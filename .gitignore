@@ -4,3 +4,7 @@
 build/
 terraform.tfvars
 .base-ast/
+.venv/
+__pycache__/
+.pytest_cache/
+.venv/
