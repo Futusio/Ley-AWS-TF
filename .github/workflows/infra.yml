@@ -1,0 +1,113 @@
+name: infra
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-north-1
+  TF_VERSION: 1.17.2
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pytest==8.3.4
+      - run: pytest -q
+
+  plan:
+    if: github.event_name == 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # required for the job to get an OIDC token
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/ley-tf-ci-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - run: terraform init
+      - run: terraform validate
+      - name: terraform plan
+        run: terraform plan -lock=false -no-color | tee plan.txt
+      - name: plan to summary
+        if: always()
+        run: |
+          test -f plan.txt || exit 0
+          {
+            echo '### terraform plan'
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    environment: prod # waits for approval; token sub = ...:environment:prod
+    concurrency:
+      group: tf-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/ley-tf-ci-apply
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init
+      - name: terraform plan
+        run: terraform plan -out=tfplan -no-color | tee plan.txt
+      - name: plan to summary
+        run: |
+          {
+            echo '### terraform plan (main)'
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: terraform apply
+        run: terraform apply -no-color tfplan
+      - name: smoke test
+        run: |
+          aws lambda invoke --function-name chunk-consumer-tf \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{"Records":[{"messageId":"ok","body":"{\"n\":1}"},{"messageId":"bad","body":"{\"fail\":true}"}]}' \
+            out.json
+          cat out.json
+          jq -e '.batchItemFailures == [{"itemIdentifier":"bad"}]' out.json
