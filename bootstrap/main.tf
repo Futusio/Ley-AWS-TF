@@ -28,7 +28,9 @@ provider "aws" {
 }
 
 locals {
-  repo = "Futusio/Ley-AWS-TF"
+  # GitHub puts immutable owner/repo IDs into the OIDC sub claim (owner@id/repo@id),
+  # so a re-created repo with the same name cannot assume these roles
+  repo = "Futusio@76515078/Ley-AWS-TF@1477974524"
 
   subjects = {
     plan  = ["repo:${local.repo}:pull_request"]
